@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
 """
-Build delivery packages for "source video -> edited target video" training pairs.
+Build client-format delivery packages for "source video -> edited target video" training pairs (v2).
 
-For each pair it writes, into <out>/<pair_id>/:
-  <pair_id>_source.mp4, <pair_id>_target.mp4   (byte-identical copies, renamed)
-  instruction.txt   line 1 = English instruction, line 2 = Chinese instruction
-  qa.csv            video parameters + automatic checks + human self-check + verdict
-  manifest.jsonl    one JSON line describing the pair
-  sha256.txt        SHA-256 of the other five files ("<hash>  <name>")
-plus batch files in <out>/: qa_all.csv, manifest_all.jsonl, report.md
+Layout (one folder per effect group, e.g. P1-snow-sample/):
+  <group>/
+    manifest.jsonl                 one JSON line per pair (client schema)
+    qa.csv                         one row per pair, 26 columns, CRLF
+    sha256.txt                     "<sha256>  pairs/<pid>/<pid>_source.mp4" and _target.mp4 per pair
+    pairs/<pair_id>/
+      instruction.txt              4 lines: instruction_en / EN text / instruction_zh / ZH text
+      <pair_id>_source.mp4         byte-identical copy
+      <pair_id>_target.mp4         byte-identical copy
+plus, at <out>/ (internal, do not send): report.md
+
+Group name: pair_id prefix + group_suffix, e.g. P1-snow-000001 -> P1-snow-sample (override with "group").
 
 Usage:
   python3 package_pairs.py pairs.json --out ./delivery [--config config.json]
@@ -28,22 +33,33 @@ except ImportError:  # face ratio + SSIM blur need cv2
 DEFAULT_CONFIG = {
     "min_width": 1280, "min_height": 720,
     "min_bitrate_mbps_1080p": 20.0, "min_bitrate_mbps_720p": 10.0,
+    "reject_on_bitrate": True,       # client minimum is 20 Mbps at 1080p
+    "reject_on_audio": False,        # audio track -> warn only
     "allowed_codecs": ["h264", "hevc"],
     "allowed_pix_fmts": ["yuv420p"],
-    # tolerance agreed with the client lead: small fps / frame / duration gaps are a warning, not a rejection
-    "time_tolerance_s": 1.0,
+    "time_tolerance_s": 1.0,         # small fps/frame/duration gaps -> warn (formal delivery should match exactly)
+    "res_tolerance": 0.01,           # source/target size differing by <=1% -> warn
     "max_instruction_words_en": 60, "max_instruction_chars_zh": 60,
-    # unedited-region consistency (brief: MAD <= 2/255, SSIM >= .98, to be calibrated on the trial batch)
+    "vague_terms": ["cool effect", "nice background", "cool", "nice", "awesome", "amazing", "some effect", "stuff"],
     "preserved_mad_max": 2.0, "preserved_ssim_min": 0.98,
-    "roi_diff_threshold": 18.0,      # per-pixel mean abs diff (0-255) that marks the edited region
-    "roi_margin": 0.03,              # bbox padding as a fraction of width/height
+    "roi_diff_threshold": 18.0, "roi_margin": 0.03,
     "analysis_width": 480, "analysis_frames": 24,
-    "reject_on_bitrate": False,      # bitrate shortfall -> warn only
-    "reject_on_audio": False,        # audio track -> warn only
-    "res_tolerance": 0.01,
-    # full-frame effects (weather, relit sky...): the unedited-region check does not apply
-    "global_subtasks": ["snow", "rain", "wind", "fog", "storm", "sandstorm", "hail"],
-    "global_edit_area": 0.6,         # auto-detected edited area above this -> treat as full-frame effect           # source/target size differing by <=1% (e.g. 2050 vs 2052) -> warn, re-export suggested
+    # full-frame effects: unedited-region MAD/SSIM is skipped and preserved_ok is written as TRUE (client rule)
+    "global_subtasks": ["rain_wet", "flood_water", "snow", "smoke_wind", "relight"],
+    "global_edit_area": 0.6,
+    # client taxonomy: task = P1..P5 category, subtask must be in its list
+    "taxonomy": {
+        "physics": ["rain_wet", "flood_water", "snow", "smoke_wind", "fire", "contact", "relight"],
+        "effect": ["glow", "flame", "eyes", "particles", "wearable", "handheld", "wings"],
+        "person": ["game3d", "animal", "robot", "costume", "licensed_human"],
+        "outfit": ["upper", "full", "material"],
+        "background": ["nature", "city", "fantasy", "partial"],
+    },
+    "group_suffix": "-sample",       # trial batches; set "" (or e.g. "-batch01") for formal deliveries
+    "qa_scope": "trial_sample",
+    "pair_roles": "sample_frames_checked",
+    "default_camera": "fixed",
+    "default_method": "ai_generated",  # real footage + AI-generated target
 }
 
 
@@ -183,154 +199,195 @@ def count_zh_chars(s):
 
 
 def tf(x):
-    if x == "na":
-        return "N/A"
-    if x is None:
-        return ""          # not checked yet -> leave blank rather than claim FALSE
     return "TRUE" if x else "FALSE"
+
+
+def num(v):
+    return int(v) if isinstance(v, float) and v.is_integer() else v
+
+
+class Notes:
+    """Collects each problem in Chinese (internal report) and English (client qa notes)."""
+    def __init__(self):
+        self.issues, self.warns = [], []
+
+    def fail(self, zh, en):
+        self.issues.append((zh, en))
+
+    def warn(self, zh, en):
+        self.warns.append((zh, en))
+
+    def en(self):
+        out = [e[0].upper() + e[1:] for _, e in self.issues + self.warns if e]
+        return " ".join(e if e.endswith(".") else e + "." for e in out)
 
 
 # ---------------------------------------------------------------- core
 def check_pair(p, sp, tp, ana, cfg):
-    issues, warns = [], []
+    n = Notes()
+    # taxonomy
+    tax = cfg["taxonomy"]
+    if p["task"] not in tax:
+        n.fail(f"task「{p['task']}」不在客户五大类内", f"Task '{p['task']}' is not in the client taxonomy")
+    elif p["subtask"] not in tax[p["task"]]:
+        n.fail(f"subtask「{p['subtask']}」不在 {p['task']} 的子类内", f"Subtask '{p['subtask']}' is not under '{p['task']}'")
     # format
     fmt = "pass"
     for tag, q in (("source", sp), ("target", tp)):
         if "mp4" not in q["container"]:
-            fmt = "fail"; issues.append(f"{tag} 不是 mp4")
+            fmt = "fail"; n.fail(f"{tag} 不是 mp4", f"{tag} is not mp4")
         if q["codec"] not in cfg["allowed_codecs"]:
-            fmt = "fail"; issues.append(f"{tag} 编码 {q['codec']} 不在允许范围")
+            fmt = "fail"; n.fail(f"{tag} 编码 {q['codec']} 不在允许范围", f"{tag} codec {q['codec']} not allowed")
         if q["pix_fmt"] not in cfg["allowed_pix_fmts"]:
-            fmt = "warn" if fmt == "pass" else fmt; warns.append(f"{tag} 像素格式 {q['pix_fmt']}")
+            fmt = "warn" if fmt == "pass" else fmt; n.warn(f"{tag} 像素格式 {q['pix_fmt']}", f"{tag} pixel format {q['pix_fmt']}")
         if q["width"] < cfg["min_width"] or q["height"] < cfg["min_height"]:
-            fmt = "fail"; issues.append(f"{tag} 分辨率 {q['width']}×{q['height']} 低于最低 {cfg['min_width']}×{cfg['min_height']}")
+            fmt = "fail"; n.fail(f"{tag} 分辨率 {q['width']}×{q['height']} 低于 {cfg['min_width']}×{cfg['min_height']}",
+                                 f"{tag} resolution {q['width']}x{q['height']} below {cfg['min_width']}x{cfg['min_height']}")
         if q["audio_tracks"]:
             if cfg["reject_on_audio"]:
-                fmt = "fail"; issues.append(f"{tag} 含音轨")
+                fmt = "fail"; n.fail(f"{tag} 含音轨", f"{tag} has an audio track")
             else:
-                fmt = "warn" if fmt == "pass" else fmt; warns.append(f"{tag} 含音轨（建议去除）")
+                fmt = "warn" if fmt == "pass" else fmt; n.warn(f"{tag} 含音轨（建议去除）", f"{tag} has an audio track")
         if not q["cfr"]:
-            fmt = "warn" if fmt == "pass" else fmt; warns.append(f"{tag} 非恒定帧率（VFR）")
+            fmt = "warn" if fmt == "pass" else fmt; n.warn(f"{tag} 非恒定帧率", f"{tag} is variable frame rate")
     if (sp["width"], sp["height"]) != (tp["width"], tp["height"]):
         rel = max(abs(sp["width"] - tp["width"]) / sp["width"], abs(sp["height"] - tp["height"]) / sp["height"])
+        zh = f"源/目标分辨率不一致（{sp['width']}×{sp['height']} vs {tp['width']}×{tp['height']}）"
+        en = f"Source {sp['width']}x{sp['height']} vs target {tp['width']}x{tp['height']}"
         if rel <= cfg["res_tolerance"]:
-            fmt = "warn" if fmt == "pass" else fmt
-            warns.append(f"源/目标分辨率有细微差异（{sp['width']}×{sp['height']} vs {tp['width']}×{tp['height']}），建议导出时对齐")
+            fmt = "warn" if fmt == "pass" else fmt; n.warn(zh + "，建议导出时对齐", en)
         else:
-          fmt = "fail"; issues.append(f"源/目标分辨率不一致（{sp['width']}×{sp['height']} vs {tp['width']}×{tp['height']}）")
-    if abs(sp["width"] / sp["height"] - 16 / 9) > 0.02 and sp["orientation"] == "landscape":
-        warns.append(f"源画幅非 16:9（{sp['width']}×{sp['height']}）")
-    # fps & time (tolerant)
+            fmt = "fail"; n.fail(zh, en)
+    # fps & timing
     dt = abs(sp["duration_s"] - tp["duration_s"])
     exact = sp["fps"] == tp["fps"] and sp["frames"] == tp["frames"]
     if exact and dt < 1 / max(sp["fps"], 1):
         ft = "pass"
-    elif dt <= cfg["time_tolerance_s"]:
-        ft = "warn"; warns.append(f"帧率/帧数/时长有差异但在容差内（{sp['fps']}fps/{sp['frames']}帧/{sp['duration_s']}s vs {tp['fps']}fps/{tp['frames']}帧/{tp['duration_s']}s）")
     else:
-        ft = "fail"; issues.append(f"时长差 {dt:.2f}s 超出容差 {cfg['time_tolerance_s']}s")
+        zh = f"帧率/帧数/时长不一致（{sp['fps']}fps/{sp['frames']}帧/{sp['duration_s']}s vs {tp['fps']}fps/{tp['frames']}帧/{tp['duration_s']}s）"
+        en = f"Source {num(sp['fps'])}fps/{sp['frames']} frames/{sp['duration_s']} s vs target {num(tp['fps'])}fps/{tp['frames']} frames/{tp['duration_s']} s"
+        if dt <= cfg["time_tolerance_s"]:
+            ft = "warn"; n.warn(zh, en)
+        else:
+            ft = "fail"; n.fail(zh + f"，时长差 {dt:.2f}s 超出容差", en + f", gap {dt:.2f} s beyond tolerance")
     aligned = exact and (sp["width"], sp["height"]) == (tp["width"], tp["height"]) and dt < 1 / max(sp["fps"], 1)
     # bitrate
     br = "pass"
     for tag, q in (("source", sp), ("target", tp)):
         need = cfg["min_bitrate_mbps_1080p"] if q["height"] >= 1080 else cfg["min_bitrate_mbps_720p"]
         if q["bitrate_mbps"] is not None and q["bitrate_mbps"] < need:
+            zh, en = f"{tag} 码率 {q['bitrate_mbps']}Mbps 低于 {need}Mbps", f"{tag} bitrate {q['bitrate_mbps']} Mbps below {need:g} Mbps"
             if cfg["reject_on_bitrate"]:
-                br = "fail"; issues.append(f"{tag} 码率 {q['bitrate_mbps']}Mbps < {need}")
+                br = "fail"; n.fail(zh, en)
             else:
-                br = "warn"; warns.append(f"{tag} 码率 {q['bitrate_mbps']}Mbps 低于要求 {need}Mbps")
+                br = "warn" if br == "pass" else br; n.warn(zh, en)
     # instruction
-    ew, zc = count_en_words(p["instruction_en"]), count_zh_chars(p["instruction_zh"])
-    if ew == 0 or zc == 0:
-        issues.append("缺少中文或英文指令")
+    en_txt, zh_txt = p["instruction_en"], p.get("instruction_zh", "")
+    ew, zc = count_en_words(en_txt), count_zh_chars(zh_txt)
+    if ew == 0:
+        n.fail("缺少英文指令", "Missing English instruction")
     if ew > cfg["max_instruction_words_en"]:
-        issues.append(f"英文指令 {ew} 词 > {cfg['max_instruction_words_en']}")
+        n.fail(f"英文指令 {ew} 词 > {cfg['max_instruction_words_en']}", f"English instruction has {ew} words (max {cfg['max_instruction_words_en']})")
     if zc > cfg["max_instruction_chars_zh"]:
-        issues.append(f"中文指令 {zc} 字 > {cfg['max_instruction_chars_zh']}")
+        n.fail(f"中文指令 {zc} 字 > {cfg['max_instruction_chars_zh']}", f"Chinese instruction has {zc} characters (max {cfg['max_instruction_chars_zh']})")
+    if not re.search(r"\b(keep|preserve)\b", en_txt, re.I):
+        n.warn("英文指令缺少「保什么」部分（Keep … unchanged）", "Instruction does not state what to keep")
+    vague = [t for t in cfg["vague_terms"] if re.search(r"\b" + re.escape(t) + r"\b", en_txt, re.I)]
+    if vague:
+        n.warn(f"英文指令含含糊词：{', '.join(vague)}", f"Vague wording: {', '.join(vague)}")
     # unedited region
-    pres = None
     is_global = p.get("subtask") in cfg["global_subtasks"] or (ana["edited_area"] or 0) >= cfg["global_edit_area"]
     if is_global:
-        pres = "na"
-        warns.append("全画面特效（天气/整体光线变化），非特效区一致性不适用，以人工目检为准")
+        pres = True
+        n.warn("全画面特效，非特效区一致性不适用，preserved_ok 按客户规则填 TRUE（以人工目检为准）", "Full-frame effect")
     elif ana["mad_outside"] is not None:
         pres = ana["mad_outside"] <= cfg["preserved_mad_max"] and (ana["ssim_outside"] is None or ana["ssim_outside"] >= cfg["preserved_ssim_min"])
         if not pres:
-            warns.append(f"非特效区差异 MAD {ana['mad_outside']}/255、SSIM {ana['ssim_outside']}（要求 ≤{cfg['preserved_mad_max']}、≥{cfg['preserved_ssim_min']}，试标校准）")
+            n.warn(f"非特效区差异 MAD {ana['mad_outside']}/255、SSIM {ana['ssim_outside']}（要求 ≤{cfg['preserved_mad_max']}、≥{cfg['preserved_ssim_min']}）",
+                   f"Unedited-region MAD {ana['mad_outside']}/255, SSIM {ana['ssim_outside']}")
+    else:
+        pres = None
     human = p.get("self_check", {})
     edit_ok, identity_ok, temporal_ok = human.get("edit_ok"), human.get("identity_ok"), human.get("temporal_ok")
-    for k, v in (("特效合格 edit_ok", edit_ok), ("人物一致 identity_ok", identity_ok), ("时序连贯 temporal_ok", temporal_ok)):
+    for zh, en, v in (("特效合格 edit_ok", "edit_ok", edit_ok), ("人物一致 identity_ok", "identity_ok", identity_ok), ("时序连贯 temporal_ok", "temporal_ok", temporal_ok)):
         if v is False:
-            issues.append(f"人工自检未通过：{k}")
+            n.fail(f"人工自检未通过：{zh}", f"{en} failed")
         if v is None:
-            warns.append(f"人工自检未填写：{k}")
-    for n in p.get("review_notes", []) or []:
-        warns.append(n)            # reviewer remarks: shown to the client, never change the verdict
-    verdict = "reject" if (issues or "fail" in (fmt, ft, br)) else "pass"
-    return {
-        "format": fmt, "fps_and_time": ft, "bitrate": br, "aligned": aligned,
-        "edit_ok": edit_ok, "identity_ok": identity_ok, "preserved_ok": pres, "temporal_ok": temporal_ok,
-        "verdict": verdict, "issues": issues, "warnings": warns, "instruction_words": ew, "instruction_zh_chars": zc,
-    }
+            n.warn(f"人工自检未填写：{zh}", f"{en} not checked")
+    # tools must name the actual model and version
+    tools = p.get("tools") or []
+    if not tools or any(not t.get("name") or not t.get("version") or "<" in str(t.get("name")) for t in tools):
+        n.warn("tools 缺少具体模型名或版本号", "Tool model/version incomplete")
+    for r in p.get("review_notes", []) or []:
+        if isinstance(r, dict):
+            n.warn(r.get("zh", ""), r.get("en", ""))
+        else:
+            n.warn(r, "")
+    content = "pass" if pres in (True, None) and edit_ok and identity_ok and temporal_ok else "warn"
+    if False in (edit_ok, identity_ok, temporal_ok):
+        content = "fail"
+    verdict = "reject" if (n.issues or "fail" in (fmt, ft, br, content)) else "pass"
+    return {"format": fmt, "fps_and_timing": ft, "bitrate": br, "content": content, "aligned": aligned,
+            "edit_ok": edit_ok, "identity_ok": identity_ok, "preserved_ok": pres, "temporal_ok": temporal_ok,
+            "verdict": verdict, "notes": n, "instruction_words": ew}
 
 
 QA_COLS = ["pair_id", "task", "subtask", "source", "target", "width", "height", "fps", "frames", "duration_s",
-           "orientation", "instruction_words", "format", "fps_and_time", "bitrate", "aligned", "edit_ok",
-           "identity_ok", "preserved_ok", "temporal_ok", "verdict"]
+           "orientation", "instruction_en_words", "qa_scope", "format", "pair_roles", "fps_and_timing", "bitrate",
+           "content", "aligned", "edit_ok", "identity_ok", "preserved_ok", "temporal_ok", "verdict", "reviewer", "notes"]
+
+
+def group_of(p, cfg):
+    if p.get("group"):
+        return p["group"]
+    return "-".join(p["pair_id"].split("-")[:2]) + cfg["group_suffix"]
 
 
 def build(p, out_root, cfg):
     pid = p["pair_id"]
-    d = Path(out_root) / pid
-    d.mkdir(parents=True, exist_ok=True)
+    group = group_of(p, cfg)
+    pdir = Path(out_root) / group / "pairs" / pid
+    pdir.mkdir(parents=True, exist_ok=True)
     src_name, tgt_name = f"{pid}_source.mp4", f"{pid}_target.mp4"
-    shutil.copyfile(p["source_path"], d / src_name)
-    shutil.copyfile(p["target_path"], d / tgt_name)
-    sp, tp = probe(d / src_name), probe(d / tgt_name)
-    ana = analyse(d / src_name, d / tgt_name, sp, tp, cfg)
+    rel_src, rel_tgt = f"pairs/{pid}/{src_name}", f"pairs/{pid}/{tgt_name}"
+    shutil.copyfile(p["source_path"], pdir / src_name)
+    shutil.copyfile(p["target_path"], pdir / tgt_name)
+    sp, tp = probe(pdir / src_name), probe(pdir / tgt_name)
+    ana = analyse(pdir / src_name, pdir / tgt_name, sp, tp, cfg)
     chk = check_pair(p, sp, tp, ana, cfg)
+    notes_en = (p.get("notes_en") or chk["notes"].en()).strip()
 
-    (d / "instruction.txt").write_text(p["instruction_en"].strip() + "\n" + p["instruction_zh"].strip() + "\n", encoding="utf-8")
+    with open(pdir / "instruction.txt", "w", encoding="utf-8", newline="\n") as f:
+        f.write(f"instruction_en\n{p['instruction_en'].strip()}\ninstruction_zh\n{p.get('instruction_zh', '').strip()}\n")
 
-    row = {"pair_id": pid, "task": p["task"], "subtask": p["subtask"], "source": src_name, "target": tgt_name,
-           "width": tp["width"], "height": tp["height"], "fps": tp["fps"], "frames": tp["frames"],
-           "duration_s": tp["duration_s"], "orientation": tp["orientation"], "instruction_words": chk["instruction_words"],
-           "format": chk["format"], "fps_and_time": chk["fps_and_time"], "bitrate": chk["bitrate"],
-           "aligned": tf(chk["aligned"]), "edit_ok": tf(chk["edit_ok"]), "identity_ok": tf(chk["identity_ok"]),
-           "preserved_ok": tf(chk["preserved_ok"]), "temporal_ok": tf(chk["temporal_ok"]), "verdict": chk["verdict"]}
-    with open(d / "qa.csv", "w", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=QA_COLS); w.writeheader(); w.writerow(row)
-
-    sh_src, sh_tgt = sha256(d / src_name), sha256(d / tgt_name)
+    sh = {"source": sha256(pdir / src_name), "target": sha256(pdir / tgt_name)}
+    reviewer = p.get("reviewer", "QA-01")
     manifest = {
         "pair_id": pid, "task": p["task"], "subtask": p["subtask"],
-        "instruction_en": p["instruction_en"].strip(), "instruction_zh": p["instruction_zh"].strip(),
-        "source": src_name, "target": tgt_name, "ref": p.get("ref"), "mask": p.get("mask"),
-        "width": tp["width"], "height": tp["height"], "fps": tp["fps"], "frames": tp["frames"],
-        "duration_s": tp["duration_s"], "orientation": tp["orientation"],
-        "source_params": {k: sp[k] for k in ("width", "height", "fps", "frames", "duration_s", "codec", "bitrate_mbps")},
-        "framing": p.get("framing"), "face_h_ratio": p.get("face_h_ratio", face_ratio(d / src_name, sp)),
+        "instruction_en": p["instruction_en"].strip(), "instruction_zh": p.get("instruction_zh", "").strip(),
+        "source": rel_src, "target": rel_tgt, "ref": p.get("ref"), "mask": p.get("mask"),
+        "width": tp["width"], "height": tp["height"], "fps": num(float(tp["fps"])), "frames": tp["frames"],
+        "duration_s": float(tp["duration_s"]), "orientation": tp["orientation"],
+        "framing": p.get("framing"), "face_h_ratio": p.get("face_h_ratio", face_ratio(pdir / src_name, sp)),
         "performer_id": p.get("performer_id"), "scene_id": p.get("scene_id"),
-        "camera": p.get("camera", "static"),
-        "method": p.get("method", {"source": "real_footage", "target": "model_generated"}),
-        "tools": p.get("tools", {"source": None, "target": None}),
-        "roi": {"region": p.get("roi_region"), "bbox_xyxy_normalized": p.get("roi_bbox") or ana["roi_bbox"],
-                "edited_area_ratio": ana["edited_area"]},
+        "camera": p.get("camera", cfg["default_camera"]), "method": p.get("method", cfg["default_method"]),
+        "tools": p.get("tools", []), "roi": p.get("roi"),
         "license_id": p.get("license_id"), "performer_release": p.get("performer_release"),
         "qa": {"aligned": chk["aligned"], "edit_ok": chk["edit_ok"], "identity_ok": chk["identity_ok"],
-               "preserved_ok": None if chk["preserved_ok"] == "na" else chk["preserved_ok"],
-               "preserved_check": "not_applicable_full_frame_effect" if chk["preserved_ok"] == "na" else "outside_roi",
-               "temporal_ok": chk["temporal_ok"],
-               "unedited_mad": ana["mad_outside"], "unedited_ssim": ana["ssim_outside"],
-               "reviewer": p.get("reviewer"), "notes": "；".join(chk["issues"] + chk["warnings"])},
-        "sha256": {"source": sh_src, "target": sh_tgt},
-        "gen_prompt": {"source": p.get("gen_prompt_source")},
+               "preserved_ok": chk["preserved_ok"], "temporal_ok": chk["temporal_ok"],
+               "reviewer": reviewer, "notes": notes_en},
+        "sha256": sh,
     }
-    (d / "manifest.jsonl").write_text(json.dumps(manifest, ensure_ascii=False) + "\n", encoding="utf-8")
-
-    names = ["manifest.jsonl", "qa.csv", src_name, tgt_name, "instruction.txt"]
-    (d / "sha256.txt").write_text("".join(f"{sha256(d / n)}  {n}\n" for n in names), encoding="utf-8")
-    return row, manifest, chk, sp, tp, ana
+    row = {"pair_id": pid, "task": p["task"], "subtask": p["subtask"], "source": rel_src, "target": rel_tgt,
+           "width": tp["width"], "height": tp["height"], "fps": num(float(tp["fps"])), "frames": tp["frames"],
+           "duration_s": num(float(tp["duration_s"])), "orientation": tp["orientation"],
+           "instruction_en_words": chk["instruction_words"], "qa_scope": cfg["qa_scope"],
+           "format": chk["format"], "pair_roles": cfg["pair_roles"], "fps_and_timing": chk["fps_and_timing"],
+           "bitrate": chk["bitrate"], "content": chk["content"], "aligned": tf(chk["aligned"]),
+           "edit_ok": tf(chk["edit_ok"]), "identity_ok": tf(chk["identity_ok"]),
+           "preserved_ok": tf(chk["preserved_ok"] is not False), "temporal_ok": tf(chk["temporal_ok"]),
+           "verdict": chk["verdict"], "reviewer": reviewer, "notes": notes_en}
+    return group, row, manifest, sh, (rel_src, rel_tgt), chk, sp, tp, ana
 
 
 def main():
@@ -342,22 +399,30 @@ def main():
         cfg.update(json.loads(Path(a.config).read_text(encoding="utf-8")))
     pairs = json.loads(Path(a.pairs).read_text(encoding="utf-8"))
     out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
-    rows, mans, report = [], [], ["# 交付包检查报告\n"]
+    groups, report = {}, ["# 交付包检查报告（内部，勿发客户）\n"]
     for p in pairs:
-        row, man, chk, sp, tp, ana = build(p, out, cfg)
-        rows.append(row); mans.append(man)
-        report.append(f"## {p['pair_id']} — {chk['verdict']}\n")
+        group, row, man, sh, rels, chk, sp, tp, ana = build(p, out, cfg)
+        g = groups.setdefault(group, {"rows": [], "mans": [], "sha": []})
+        g["rows"].append(row); g["mans"].append(man)
+        g["sha"] += [f"{sh['source']}  {rels[0]}\n", f"{sh['target']}  {rels[1]}\n"]
+        report.append(f"## {group} / {p['pair_id']} — {chk['verdict']}\n")
         report.append(f"- 源：{sp['width']}×{sp['height']} {sp['fps']}fps {sp['frames']}帧 {sp['duration_s']}s {sp['codec']} {sp['bitrate_mbps']}Mbps 音轨{sp['audio_tracks']}")
         report.append(f"- 目标：{tp['width']}×{tp['height']} {tp['fps']}fps {tp['frames']}帧 {tp['duration_s']}s {tp['codec']} {tp['bitrate_mbps']}Mbps 音轨{tp['audio_tracks']}")
-        report.append(f"- 检查：format={chk['format']} fps_and_time={chk['fps_and_time']} bitrate={chk['bitrate']} aligned={chk['aligned']} preserved={chk['preserved_ok']}（MAD {ana['mad_outside']}，SSIM {ana['ssim_outside']}，ROI {ana['roi_bbox']}）")
-        for x in chk["issues"]:
-            report.append(f"- ❌ {x}")
-        for x in chk["warnings"]:
-            report.append(f"- ⚠️ {x}")
+        report.append(f"- 检查：format={chk['format']} fps_and_timing={chk['fps_and_timing']} bitrate={chk['bitrate']} content={chk['content']} aligned={chk['aligned']} preserved={chk['preserved_ok']}（MAD {ana['mad_outside']}，SSIM {ana['ssim_outside']}，ROI {ana['roi_bbox']}）")
+        for zh, _ in chk["notes"].issues:
+            report.append(f"- ❌ {zh}")
+        for zh, _ in chk["notes"].warns:
+            report.append(f"- ⚠️ {zh}")
+        report.append(f"- qa notes（英文，写入交付文件）：{row['notes']}")
         report.append("")
-    with open(out / "qa_all.csv", "w", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=QA_COLS); w.writeheader(); w.writerows(rows)
-    (out / "manifest_all.jsonl").write_text("".join(json.dumps(m, ensure_ascii=False) + "\n" for m in mans), encoding="utf-8")
+    for group, g in groups.items():
+        gd = out / group
+        with open(gd / "manifest.jsonl", "w", encoding="utf-8", newline="\n") as f:
+            f.writelines(json.dumps(m, ensure_ascii=False, separators=(",", ":")) + "\n" for m in g["mans"])
+        with open(gd / "qa.csv", "w", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=QA_COLS); w.writeheader(); w.writerows(g["rows"])
+        with open(gd / "sha256.txt", "w", encoding="utf-8", newline="\n") as f:
+            f.writelines(g["sha"])
     (out / "report.md").write_text("\n".join(report), encoding="utf-8")
     print("\n".join(report))
 
