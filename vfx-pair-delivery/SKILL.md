@@ -112,10 +112,11 @@ snow, smoke_wind, relight, or auto-detected edit area ≥ 60 %) write `preserved
   "face_h_ratio": 0.15,                      // face height / frame height; auto-detected if omitted and OpenCV has a face model
   "roi": "head+hair",
   "camera": "fixed", "method": "ai_generated",
-  "tools": [{"name": "Wan", "version": "3.0"}],
+  "tools": [{"name": "Seedance", "version": "2.5"}],
   "performer_id": "ACT-003", "scene_id": "SC-003", "license_id": "LIC-2026-003", "performer_release": false,
   "reviewer": "QA-01",
   "self_check": {"edit_ok": true, "identity_ok": true, "temporal_ok": true},
+  "preserved_ok": true,                      // optional reviewer override, e.g. fire glow lighting the background is acceptable
   "review_notes": [{"zh": "内部备注", "en": "Client-facing note"}],   // optional, never changes the verdict
   "notes_en": "optional: replaces the auto-generated English notes",
   "group": "optional: override the group folder name"

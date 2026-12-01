@@ -307,6 +307,11 @@ def check_pair(p, sp, tp, ana, cfg):
                    f"Unedited-region MAD {ana['mad_outside']}/255, SSIM {ana['ssim_outside']}")
     else:
         pres = None
+    if p.get("preserved_ok") is not None:      # reviewer decision, e.g. fire glow lighting the background is acceptable
+        if pres is False and p["preserved_ok"]:
+            n.warns = [w for w in n.warns if not w[0].startswith("非特效区差异")]
+            n.warn("非特效区差异经人工确认可接受（如火光照亮背景）", "")
+        pres = p["preserved_ok"]
     human = p.get("self_check", {})
     edit_ok, identity_ok, temporal_ok = human.get("edit_ok"), human.get("identity_ok"), human.get("temporal_ok")
     for zh, en, v in (("特效合格 edit_ok", "edit_ok", edit_ok), ("人物一致 identity_ok", "identity_ok", identity_ok), ("时序连贯 temporal_ok", "temporal_ok", temporal_ok)):
