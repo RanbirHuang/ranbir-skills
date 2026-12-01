@@ -64,6 +64,8 @@ tools, roi, license_id, performer_release, qa, sha256`
   do not write the footage source. `performer_release`: `false` unless a real release exists.
 - `qa`: `{aligned, edit_ok, identity_ok, preserved_ok, temporal_ok, reviewer, notes}` — booleans,
   reviewer ID like `QA-01`, notes in short English.
+- `progression: true` (after `roi`) for rain_wet / flood_water / snow — the effect must build up
+  over the clip (dry → wet, no snow → settled snow).
 - `sha256`: `{source, target}`.
 
 **qa.csv** — exactly these 26 columns (client sample):
@@ -76,7 +78,9 @@ Booleans are `TRUE`/`FALSE`; check columns are `pass`/`warn`/`fail`; verdict `pa
 or over time)* + *what to keep*. No vague words ("cool effect", "nice background"). Chinese is
 optional but we always include it.
 
-**Quality bar** — source and target must have identical resolution, fps and frame count in a formal
+**Quality bar** — clip length 5–8 s; face height ≥ 25 % of frame for chest/half-body framing;
+hands visible ≥ 60 % of the clip for physics/effect pairs; no duplicated or dropped frames in the
+target (AI tools that render at another fps and get padded fail this). Source and target must have identical resolution, fps and frame count in a formal
 delivery; bitrate ≥ 20 Mbps at 1080p (below = fail). Full-frame effects (rain_wet, flood_water,
 snow, smoke_wind, relight, or auto-detected edit area ≥ 60 %) write `preserved_ok = TRUE`.
 

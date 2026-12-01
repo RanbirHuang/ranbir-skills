@@ -47,6 +47,9 @@ DEFAULT_CONFIG = {
     # full-frame effects: unedited-region MAD/SSIM is skipped and preserved_ok is written as TRUE (client rule)
     "global_subtasks": ["rain_wet", "flood_water", "snow", "smoke_wind", "relight"],
     "global_edit_area": 0.6,
+    # client spec P1: rain / water / snow must progress (dry -> wet, none -> settled snow); manifest marks progression: true
+    "progression_subtasks": ["rain_wet", "flood_water", "snow"],
+    "max_duration_s": 8.0, "min_duration_s": 5.0,
     # client taxonomy: task = P1..P5 category, subtask must be in its list
     "taxonomy": {
         "physics": ["rain_wet", "flood_water", "snow", "smoke_wind", "fire", "contact", "relight"],
@@ -270,6 +273,9 @@ def check_pair(p, sp, tp, ana, cfg):
             ft = "warn"; n.warn(zh, en)
         else:
             ft = "fail"; n.fail(zh + f"，时长差 {dt:.2f}s 超出容差", en + f", gap {dt:.2f} s beyond tolerance")
+    if not (cfg["min_duration_s"] - 0.05 <= tp["duration_s"] <= cfg["max_duration_s"] + 0.05):
+        n.warn(f"时长 {tp['duration_s']}s 不在客户要求的 {cfg['min_duration_s']:g}–{cfg['max_duration_s']:g} 秒内",
+               f"Duration {tp['duration_s']} s outside {cfg['min_duration_s']:g}-{cfg['max_duration_s']:g} s")
     aligned = exact and (sp["width"], sp["height"]) == (tp["width"], tp["height"]) and dt < 1 / max(sp["fps"], 1)
     # bitrate
     br = "pass"
@@ -377,6 +383,7 @@ def build(p, out_root, cfg):
         "performer_id": p.get("performer_id"), "scene_id": p.get("scene_id"),
         "camera": p.get("camera", cfg["default_camera"]), "method": p.get("method", cfg["default_method"]),
         "tools": p.get("tools", []), "roi": p.get("roi"),
+        **({"progression": True} if p.get("progression", p["subtask"] in cfg["progression_subtasks"]) else {}),
         "license_id": p.get("license_id"), "performer_release": p.get("performer_release"),
         "qa": {"aligned": chk["aligned"], "edit_ok": chk["edit_ok"], "identity_ok": chk["identity_ok"],
                "preserved_ok": chk["preserved_ok"], "temporal_ok": chk["temporal_ok"],
